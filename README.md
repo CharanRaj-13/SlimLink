@@ -1,6 +1,6 @@
 <div align="center">
 
-# Smart URL Shortener
+# SlimLink URL Shortener
 
 ### Create, share, and understand every link.
 
@@ -16,7 +16,7 @@ A polished URL management workspace with private accounts, verified email sign-i
 
 ## About
 
-Smart URL Shortener is a full-stack link management application. Create short links with custom aliases and optional expiry dates, share them as QR codes, and review click activity in a private dashboard.
+SlimLink is a full-stack link management application. Create short links with custom aliases and optional expiry dates, share them as QR codes, and review click activity in a private dashboard.
 
 The frontend is a React/Vite single-page app. The API is an Express service backed by MongoDB and Mongoose. User accounts require email verification before login. For a hosted setup, deploy the frontend to Vercel, the API to Render, and connect both environments to MongoDB Atlas.
 
@@ -97,6 +97,7 @@ Open <http://localhost:5173>, register with an inbox you can access, open the ve
 | `npm start` | Start the API |
 | `npm run dev:client` | Start the Vite development server |
 | `npm test` | Run the API and authentication test suite |
+| `npm run check:smtp` | Check SMTP connection/authentication without sending an email |
 | `npm run build` | Create the production frontend in `dist/` |
 | `npm run preview` | Preview the production frontend build |
 
@@ -119,6 +120,39 @@ Open <http://localhost:5173>, register with an inbox you can access, open the ve
 | `VITE_API_BASE_URL` | Frontend build | API origin ending in `/api`; local default is `/api` |
 
 Never add `.env` or provider credentials to GitHub. `VITE_` variables are included in the browser build and must contain no secrets.
+
+### Gmail SMTP
+
+For Gmail, use these API-side settings in `.env`:
+
+```env
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_SECURE=false
+SMTP_USER=your-full-gmail-address@gmail.com
+SMTP_PASSWORD=your-16-character-google-app-password
+EMAIL_FROM=SlimLink <your-full-gmail-address@gmail.com>
+```
+
+Enable 2-Step Verification on the Google account and create an App Password for mail. `SMTP_USER` should be the full Gmail address. `EMAIL_FROM` should use that same address, or a sender alias Gmail has authorized. The mailer strips spaces from a Gmail App Password in case it was copied in grouped form. Never use your regular Google account password. After changing SMTP values, restart the API so the process reloads `.env`.
+
+Check the SMTP host, TLS mode, and authentication without sending mail:
+
+```powershell
+npm run check:smtp
+```
+
+This command reads local `.env`, never prints credential values, and sends no email. A successful result confirms SMTP connection/authentication, but cannot confirm inbox delivery. If registration still does not result in an email:
+
+1. Confirm the browser is posting to the intended backend (`POST /api/auth/register`) and inspect the response message. An SMTP failure happens after the unverified user record is created; the response explicitly says this and offers resend.
+2. Watch the API terminal during registration. It logs only a safe error category and remediation, never the SMTP response text, recipient, or token.
+3. Check Gmail Spam, Promotions, and All Mail; search for `subject:(Verify your email)`.
+4. Check that `FRONTEND_URL` is the exact frontend origin. Local links should open `http://localhost:5173/verify-email`; production links must use the Vercel origin, not the API origin.
+5. Use **Resend verification email** for an existing unverified account. It intentionally gives a generic response to protect account privacy and enforces a 60-second per-account cooldown plus an IP rate limit.
+
+The verification link has a 15-minute lifetime and is single use. After editing a deployment environment variable, restart/redeploy the backend. `check:smtp` can also run in the host environment to distinguish SMTP connectivity from mailbox filtering.
+
+For the full production sequence, use [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md).
 
 ## MongoDB Atlas setup
 
@@ -264,6 +298,13 @@ Tests use an ephemeral MongoDB instance and mock SMTP, so they do not send real 
 - SMTP, MongoDB, and JWT secrets belong only in local `.env` or backend-host secret settings.
 - Restrict CORS to known frontend origins, use a least-privilege Atlas database user, and allowlist Render outbound IP ranges in Atlas.
 - Click analytics do not store raw visitor IP addresses.
+
+## Known limitations
+
+- `npm run check:smtp` proves SMTP reachability/authentication but does not send a message or guarantee inbox placement. Provider filtering and delivery must be checked with a real test registration to an inbox you control.
+- Resend intentionally returns the same public response for existing and nonexistent emails, so the UI cannot confirm that a resend was actually sent.
+- The production frontend build currently emits a large JavaScript chunk warning due to the charting/application bundle; the build succeeds, but code splitting could reduce initial download size.
+- The Express API is designed for a Render Web Service. A Vercel Express function deployment would need separate validation against Vercel's serverless limits and lifecycle behavior.
 
 ## License
 

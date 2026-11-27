@@ -7,7 +7,8 @@ const connectDB = async () => {
 
     console.log("MongoDB connected successfully");
   } catch (error) {
-    console.error("MongoDB connection failed:", error.message);
+    const safeCode = typeof error.code === "string" || Number.isInteger(error.code) ? error.code : undefined;
+    console.error("MongoDB connection failed", { name: error.name || "MongoError", ...(safeCode ? { code: safeCode } : {}) });
     process.exit(1);
   }
 };

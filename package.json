@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node src/server.js",
+    "check:smtp": "node src/scripts/checkSmtp.js",
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",

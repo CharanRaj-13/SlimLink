@@ -6,7 +6,7 @@ const crypto = require("crypto");
 const rateLimit = require("express-rate-limit");
 const User = require("../models/User");
 const EmailVerification = require("../models/EmailVerification");
-const { sendVerificationEmail } = require("../config/email");
+const { sendVerificationEmail, describeEmailFailure, logEmailFailure } = require("../config/email");
 const auth = require("../middleware/auth");
 const router = express.Router();
 
@@ -16,22 +16,53 @@ const registrationSchema = z.object({ name: z.string().trim().min(2).max(80), em
 const tokenFor = user => jwt.sign({ id: user._id.toString(), email: user.email }, process.env.JWT_SECRET, { expiresIn: "7d" });
 const publicUser = user => ({ id: user._id, name: user.name, email: user.email, isEmailVerified: user.isEmailVerified });
 const resendCooldownMs = 60 * 1000;
-const resendLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false, message: { status: "error", message: "Too many requests. Please try again later." } });
+const resendLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => {
+    console.warn("[email] Resend request rate limited", { windowMinutes: 15 });
+    res.status(429).json({ status: "error", message: "Too many requests. Please try again later." });
+  },
+});
+const logResend = (stage, details = {}) => console.info("[email] Resend workflow", { stage, ...details });
 
 async function issueVerificationEmail(user) {
+  const base = (process.env.FRONTEND_URL || "").split(",")[0].trim().replace(/\/$/, "");
+  let parsedBase;
+  try { parsedBase = new URL(base); }
+  catch { parsedBase = null; }
+  if (!parsedBase || !["http:", "https:"].includes(parsedBase.protocol) || parsedBase.pathname !== "/" || parsedBase.search || parsedBase.hash || parsedBase.username || parsedBase.password || (process.env.NODE_ENV === "production" && parsedBase.protocol !== "https:")) {
+    const error = new Error("FRONTEND_URL must be an absolute HTTP URL (HTTPS in production)");
+    error.code = "EMAIL_LINK_CONFIG_INVALID";
+    throw error;
+  }
   const token = crypto.randomBytes(32).toString("base64url");
+  console.info("[email] Verification token generated");
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 15 * 60 * 1000);
-  const record = await EmailVerification.create({ user: user._id, tokenHash: crypto.createHash("sha256").update(token).digest("hex"), expiresAt, purgeAt: new Date(expiresAt.getTime() + 24 * 60 * 60 * 1000) });
-  const base = (process.env.FRONTEND_URL || "").split(",")[0].trim().replace(/\/$/, "");
-  if (!base) { await record.deleteOne(); throw new Error("Email verification URL is not configured"); }
+  let record;
+  try {
+    record = await EmailVerification.create({ user: user._id, tokenHash: crypto.createHash("sha256").update(token).digest("hex"), expiresAt, purgeAt: new Date(expiresAt.getTime() + 24 * 60 * 60 * 1000) });
+  } catch (error) {
+    error.emailStage = "token_storage";
+    throw error;
+  }
   const verificationUrl = `${base}/verify-email#token=${encodeURIComponent(token)}`;
-  await User.updateOne({ _id: user._id, isEmailVerified: false }, { $set: { verificationEmailLastSentAt: now } });
+  try {
+    await User.updateOne({ _id: user._id, isEmailVerified: false }, { $set: { verificationEmailLastSentAt: now } });
+  } catch (error) {
+    await record.deleteOne();
+    error.emailStage = "send_state_storage";
+    throw error;
+  }
   try {
     await sendVerificationEmail({ to: user.email, name: user.name, verificationUrl });
   } catch (error) {
     await record.deleteOne();
     await User.updateOne({ _id: user._id, isEmailVerified: false }, { $set: { verificationEmailLastSentAt: new Date(now.getTime() - resendCooldownMs) } });
+    error.emailStage = "smtp_send";
     throw error;
   }
 }
@@ -49,9 +80,16 @@ router.post("/register", async (req, res) => {
   }
   try {
     await issueVerificationEmail(user);
-    return res.status(201).json({ status: "success", emailVerificationRequired: true, message: "Account created. Check your email for a verification link; it expires in 15 minutes." });
-  } catch {
-    return res.status(503).json({ status: "error", code: "EMAIL_DELIVERY_FAILED", message: "Your account was created, but we couldn't send the verification email. Use resend verification to try again." });
+    return res.status(201).json({ status: "success", email: user.email, emailVerificationRequired: true, message: "Account created. Check your email for a verification link; it expires in 15 minutes." });
+  } catch (error) {
+    logEmailFailure(error, "Registration verification email");
+    const code = error.emailStage === "token_storage" || error.emailStage === "send_state_storage"
+      ? "EMAIL_SETUP_FAILED"
+      : error.code === "EMAIL_CONFIG_MISSING" || error.code === "EMAIL_LINK_CONFIG_INVALID" ? error.code : "EMAIL_DELIVERY_FAILED";
+    const message = code === "EMAIL_SETUP_FAILED"
+      ? "Your account was created, but verification setup failed before the mail service was reached. Check MongoDB connectivity and retry."
+      : `Your account was created, but the verification email could not be sent. ${describeEmailFailure(error)}`;
+    return res.status(503).json({ status: "error", code, email: user.email, message });
   }
 });
 
@@ -60,7 +98,7 @@ router.post("/login", async (req, res) => {
   if (!parsed.success) return res.status(400).json({ status: "error", message: "Enter a valid email and password" });
   const user = await User.findOne({ email: parsed.data.email.toLowerCase() });
   if (!user || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) return res.status(401).json({ status: "error", message: "Invalid email or password" });
-  if (!user.isEmailVerified) return res.status(403).json({ status: "error", code: "EMAIL_NOT_VERIFIED", message: "Please verify your email before signing in." });
+  if (!user.isEmailVerified) return res.status(403).json({ status: "error", code: "EMAIL_NOT_VERIFIED", email: user.email, message: "Please verify your email before signing in." });
   return res.json({ status: "success", token: tokenFor(user), user: publicUser(user) });
 });
 
@@ -92,22 +130,66 @@ router.post("/verify-email", async (req, res) => {
 });
 
 router.post("/resend-verification", resendLimiter, async (req, res) => {
+  logResend("request_received");
   const parsed = z.object({ email: emailSchema }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ status: "error", message: "Enter a valid email address" });
+  if (!parsed.success) {
+    logResend("request_validation_failed");
+    return res.status(400).json({ status: "error", message: "Enter a valid email address" });
+  }
   const generic = { status: "success", message: "If this address belongs to an unverified account, a new verification email will be sent. Check your inbox shortly." };
-  const user = await User.findOne({ email: parsed.data.email.toLowerCase() });
-  if (!user || user.isEmailVerified) return res.json(generic);
-  const now = new Date(), cutoff = new Date(now.getTime() - resendCooldownMs);
-  const allowed = await User.findOneAndUpdate({ _id: user._id, isEmailVerified: false, $or: [{ verificationEmailLastSentAt: null }, { verificationEmailLastSentAt: { $lte: cutoff } }] }, { $set: { verificationEmailLastSentAt: now } }, { returnDocument: "after" });
-  if (!allowed) return res.json(generic);
-  await EmailVerification.deleteMany({ user: user._id, consumedAt: null });
   try {
+    // Read as a lean record so old Mongo documents without this field stay
+    // distinguishable from verified users. Mongoose defaults do not exist in
+    // MongoDB and are not considered by atomic query filters.
+    const user = await User.findOne({ email: parsed.data.email.toLowerCase() })
+      .select("_id email isEmailVerified verificationEmailLastSentAt")
+      .lean();
+    logResend("user_lookup_completed", { found: Boolean(user) });
+    if (!user) {
+      logResend("request_completed", { outcome: "not_eligible" });
+      return res.json(generic);
+    }
+    if (user.isEmailVerified === true) {
+      logResend("account_status_checked", { status: "verified" });
+      logResend("request_completed", { outcome: "not_eligible" });
+      return res.json(generic);
+    }
+
+    const accountState = Object.hasOwn(user, "isEmailVerified") ? "unverified" : "legacy_unverified";
+    logResend("account_status_checked", { status: accountState });
+    const now = new Date(), cutoff = new Date(now.getTime() - resendCooldownMs);
+    const allowed = await User.findOneAndUpdate({
+      _id: user._id,
+      isEmailVerified: { $ne: true },
+      $or: [{ verificationEmailLastSentAt: null }, { verificationEmailLastSentAt: { $lte: cutoff } }],
+    }, {
+      // Normalize old records as explicitly unverified when they next request mail.
+      $set: { isEmailVerified: false, verificationEmailLastSentAt: now },
+    }, { returnDocument: "after" });
+    if (!allowed) {
+      const current = await User.findById(user._id).select("isEmailVerified verificationEmailLastSentAt").lean();
+      if (!current || current.isEmailVerified === true) {
+        logResend("cooldown_decision", { allowed: false, reason: "account_state_changed" });
+      } else {
+        const lastSentAt = current.verificationEmailLastSentAt ? new Date(current.verificationEmailLastSentAt).getTime() : 0;
+        const remainingSeconds = Math.max(0, Math.ceil((lastSentAt + resendCooldownMs - Date.now()) / 1000));
+        logResend("cooldown_decision", { allowed: false, reason: remainingSeconds ? "active_cooldown" : "concurrent_request", remainingSeconds });
+      }
+      logResend("request_completed", { outcome: "not_eligible" });
+      return res.json(generic);
+    }
+
+    logResend("cooldown_decision", { allowed: true, accountState });
+    const invalidated = await EmailVerification.deleteMany({ user: user._id, consumedAt: null });
+    logResend("previous_tokens_invalidated", { count: invalidated.deletedCount || 0 });
     await issueVerificationEmail(allowed);
-  } catch {
-    await User.updateOne({ _id: user._id, isEmailVerified: false }, { $set: { verificationEmailLastSentAt: new Date(Date.now() - resendCooldownMs) } });
+    logResend("request_completed", { outcome: "smtp_accepted_inbox_unconfirmed" });
+    return res.json(generic);
+  } catch (error) {
+    logEmailFailure(error, "Resent verification email");
+    logResend("request_completed", { outcome: error.emailStage === "smtp_send" ? "smtp_failed" : "workflow_failed" });
     return res.json(generic);
   }
-  return res.json(generic);
 });
 
 router.get("/me", auth, async (req, res) => {
