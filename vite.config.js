@@ -1,0 +1,1 @@
+const {defineConfig}=require('vite');const react=require('@vitejs/plugin-react').default;const tailwind=require('@tailwindcss/vite').default;module.exports=defineConfig({plugins:[react(),tailwind()],server:{proxy:{'/api':'http://localhost:5000','/health':'http://localhost:5000'}},test:{hookTimeout:120000,testTimeout:20000}});
